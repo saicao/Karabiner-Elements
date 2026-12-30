@@ -1,5 +1,6 @@
 // Local Karabiner-Elements 17 v7 keyboard output adapter for one Y100 configuration.
 // The official Core Service does all input processing. No keyboard taps or key logs.
+#include "report_health.hpp"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <atomic>
@@ -24,10 +25,12 @@
 #include <pqrs/unix_domain_stream/impl/protocol.hpp>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 using namespace std::chrono_literals;
@@ -129,8 +132,10 @@ static bool scopeOK() {
     return false;
   }
   try {
-    auto j = json::parse(data, [](int depth, json::parse_event_t, json&) {if(depth>80){throw 1;
-}return true; }, false);
+    auto j = json::parse(data, [](int depth, json::parse_event_t, json&) {
+      if (depth > 80){ throw std::runtime_error("profile nesting limit");
+}
+      return true; }, false);
     if (!allowed(j)) {
       return false;
     }
@@ -141,33 +146,105 @@ static bool scopeOK() {
 }
 // The upstream signed daemon handles the AX prompt and its own permission check.
 // Confirm that macOS actually created an event service for this exact output.
-bool eventService() {
-  auto match = IOServiceMatching("IOHIDEventService");
-  if (!match) {
+struct Keyboard {
+  io_registry_entry_t parent = 0;
+  Keyboard() = default;
+  Keyboard(const Keyboard&) = delete;
+  ~Keyboard() { reset(); }
+  void reset() {
+    if (parent) {
+      IOObjectRelease(parent);
+    }
+    parent = 0;
+  }
+  bool locate() {
+    reset();
+    auto match = IOServiceMatching("IOHIDEventService");
+    if (!match) {
+      return false;
+    }
+    auto props = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!props) {
+      CFRelease(match);
+      return false;
+    }
+    CFDictionarySetValue(props, CFSTR("Product"), CFSTR("Karabiner CoreHID VirtualHIDKeyboard"));
+    CFDictionarySetValue(props, CFSTR("SerialNumber"), CFSTR("pqrs.org:Karabiner-CoreHID-VirtualHIDKeyboard"));
+    int vendor = 0x05ac, product = 0x024f;
+    auto vid = CFNumberCreate(nullptr, kCFNumberIntType, &vendor);
+    auto pid = CFNumberCreate(nullptr, kCFNumberIntType, &product);
+    CFDictionarySetValue(props, CFSTR("VendorID"), vid);
+    CFDictionarySetValue(props, CFSTR("ProductID"), pid);
+    CFRelease(vid);
+    CFRelease(pid);
+    CFDictionarySetValue(match, CFSTR("IOPropertyMatch"), props);
+    CFRelease(props);
+    auto service = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!service) {
+      return false;
+    }
+    for (int depth = 0; depth < 7; ++depth) {
+      if (IOObjectConformsTo(service, "IOHIDResourceDeviceUserClient")) {
+        parent = service;
+        return true;
+      }
+      io_registry_entry_t next = 0;
+      auto rc = IORegistryEntryGetParentEntry(service, kIOServicePlane, &next);
+      IOObjectRelease(service);
+      if (rc != KERN_SUCCESS) {
+        return false;
+      }
+      service = next;
+    }
+    IOObjectRelease(service);
     return false;
   }
-  auto props = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  if (!props) {
-    CFRelease(match);
+  std::optional<y100::counts> counters() const {
+    if (!parent) {
+      return {};
+    }
+    auto raw = IORegistryEntryCreateCFProperty(parent, CFSTR("IOHIDUserDeviceDebugState"), nullptr, 0);
+    if (!raw) {
+      return {};
+    }
+    if (CFGetTypeID(raw) != CFDictionaryGetTypeID()) {
+      CFRelease(raw);
+      return {};
+    }
+    auto field = [&](CFStringRef k) -> uint64_t {
+      auto v = CFDictionaryGetValue((CFDictionaryRef)raw, k);
+      int64_t n = 0;
+      if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n);
+      }
+      return n > 0 ? uint64_t(n) : 0;
+    };
+    y100::counts sample{field(CFSTR("SetReportCount")), field(CFSTR("SetReportCompletedCount")),
+                        field(CFSTR("SetReportTimeoutCount")), field(CFSTR("SetReportDroppedCount")),
+                        field(CFSTR("HandleReportCount"))};
+    CFRelease(raw);
+    return sample;
+  }
+};
+// The CoreHID 2.2.0 worker can keep the device alive after its client has
+// disconnected. Only restart our dedicated launchd job, never the input service.
+static bool recoverWorker() {
+  char program[] = "/bin/launchctl", operation[] = "kickstart", option[] = "-k";
+  char job[] = "system/org.pqrs.Karabiner-CoreHID-VirtualHIDDevice-Daemon";
+  char path[] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+  char* args[] = {program, operation, option, job, nullptr};
+  char* env[] = {path, nullptr};
+  pid_t pid = 0;
+  if (posix_spawn(&pid, program, nullptr, nullptr, args, env) != 0) {
     return false;
   }
-  CFDictionarySetValue(props, CFSTR("Product"), CFSTR("Karabiner CoreHID VirtualHIDKeyboard"));
-  CFDictionarySetValue(props, CFSTR("SerialNumber"), CFSTR("pqrs.org:Karabiner-CoreHID-VirtualHIDKeyboard"));
-  int vendor = 0x05ac, product = 0x024f;
-  auto vid = CFNumberCreate(nullptr, kCFNumberIntType, &vendor);
-  auto pid = CFNumberCreate(nullptr, kCFNumberIntType, &product);
-  CFDictionarySetValue(props, CFSTR("VendorID"), vid);
-  CFDictionarySetValue(props, CFSTR("ProductID"), pid);
-  CFRelease(vid);
-  CFRelease(pid);
-  CFDictionarySetValue(match, CFSTR("IOPropertyMatch"), props);
-  CFRelease(props);
-  auto service = IOServiceGetMatchingService(kIOMainPortDefault, match);
-  if (!service) {
-    return false;
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return false;
+    }
   }
-  IOObjectRelease(service);
-  return true;
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 static bool karabiner(int fd) {
   uid_t uid;
@@ -269,13 +346,13 @@ struct Channel {
             std::to_underlying(Reply::driver_version_mismatched), 0, std::to_underlying(Reply::virtual_hid_keyboard_ready), uint8_t(ok && isReady),
             std::to_underlying(Reply::virtual_hid_pointing_ready), 0};
   }
-  void serve(int fd) {
+  bool serve(int fd) {
     api.async_start();
     for (int i = 0; i < 100 && !failed && !connected && !done; ++i) {
       std::this_thread::sleep_for(30ms);
     }
     if (!connected || failed) {
-      return;
+      return false;
     }
     note("Karabiner v7 to CoreHID v1 connected");
     std::optional<bool> last;
@@ -283,7 +360,10 @@ struct Channel {
     uint64_t serial = 1;
     bool visible = false;
     auto nextCheck = tick;
-    unsigned int misses = 0;
+    Keyboard device;
+    y100::health health;
+    bool wedged = false;
+    auto recheck = tick;
     while (!done && connected && !failed) {
       auto now = Clock::now();
       if (now >= guard) {
@@ -304,16 +384,37 @@ struct Channel {
       }
       if (!ready) {
         visible = false;
+        device.reset();
+        health = {};
         nextCheck = now;
-        misses = 0;
       } else if (now >= nextCheck) {
-        visible = eventService();
-        nextCheck = now + (visible ? 2000ms : 150ms);
-        if (visible) {
-          misses = 0;
-        } else if (++misses == 20) {
-          note("waiting for macOS keyboard event service");
+        nextCheck = now + 45ms;
+        if (!device.parent || now >= recheck) {
+          if (!device.locate()) {
+            if (visible) {
+              break;
+            }
+            nextCheck = now + 125ms;
+            continue;
+          }
+          recheck = now + 2s;
         }
+        auto sample = device.counters();
+        if (!sample) {
+          note("no device counters, keeping native input");
+          break;
+        }
+        const auto decision = health.observe(now, *sample);
+        if (decision == y100::decision::release) {
+          note("stalled output, releasing physical keyboard");
+          wedged = true;
+          break;
+        }
+        if (health.needs_probe()) {
+          health.mark_sent(now, *sample);
+          api.async_post_report(hid::keyboard_input{});
+        }
+        visible = decision == y100::decision::healthy;
       }
       bool active = ready && visible;
       if (last != active) {
@@ -324,7 +425,7 @@ struct Channel {
         note(active ? "CoreHID keyboard ready" : "CoreHID keyboard pending");
       }
       pollfd p{fd, POLLIN, 0};
-      if (poll(&p, 1, 100) < 0) {
+      if (poll(&p, 1, 50) < 0) {
         break;
       }
       if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) {
@@ -371,13 +472,67 @@ struct Channel {
       }
     }
     shutdown(fd, SHUT_RDWR);
-    if (connected) {
+    if (connected && !wedged) {
       api.async_virtual_hid_keyboard_reset();
       api.async_virtual_hid_keyboard_terminate();
     }
     note("Karabiner session ended");
+    return wedged;
   }
 };
+// Acknowledge v7 requests even while the user has selected a blank profile.
+// Leave keyboard_ready false and discard all reports. Never replay typed keys.
+static void nativeMode(int fd, bool& paused) {
+  auto next = Clock::now();
+  auto guard = next;
+  while (!done) {
+    auto now = Clock::now();
+    if (now >= guard) {
+      bool ok = scopeOK();
+      if (!ok) {
+        paused = false;
+      }
+      if (ok && !paused) {
+        return;
+      }
+      guard = now + 300ms;
+    }
+    if (now >= next) {
+      if (!sendAll(fd, wire::make_heartbeat_frame())) {
+        return;
+      }
+      next = now + 2500ms;
+    }
+    pollfd p{fd, POLLIN, 0};
+    if (poll(&p, 1, 300) < 0 || p.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+      return;
+    }
+    if (!(p.revents & POLLIN)) {
+      continue;
+    }
+    std::array<uint8_t, 4> head;
+    if (!receive(fd, head.data(), 4)) {
+      return;
+    }
+    size_t n = wire::decode_uint32(head);
+    if (n == 0 || n > 1033) {
+      return;
+    }
+    Bytes msg(n);
+    if (!receive(fd, msg.data(), n)) {
+      return;
+    }
+    if (Msg(msg[0]) == Msg::request && n >= 9) {
+      if (!sendAll(fd, wire::make_response_frame(wire::decode_uint64(msg, 1), {}))) {
+        return;
+      }
+    } else if (Msg(msg[0]) == Msg::health_check) {
+      if (!sendAll(fd, wire::make_health_check_response_frame())) {
+        return;
+      }
+    }
+  }
+}
 int run() {
   auto dir = v7::constants::get_rootonly_directory();
   auto socketPath = v7::constants::get_server_socket_file_path();
@@ -420,7 +575,8 @@ int run() {
   }
   auto inode = s.st_ino;
   note("ready for original Karabiner Core Service");
-  bool warned = false;
+  bool paused = false;
+  y100::retry_window restarts;
   while (!done) {
     pollfd p{listener.fd, POLLIN, 0};
     if (poll(&p, 1, 1000) <= 0) {
@@ -437,25 +593,20 @@ int run() {
     timeval deadline{2, 0};
     setsockopt(peer.fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline));
     setsockopt(peer.fd, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof(deadline));
-    if (!scopeOK()) {
-      if (!warned) {
-        note("waiting for scoped Y100 configuration");
-      }
-      warned = true;
-      // Do not enter a rapid reconnect loop on a different user or profile.
-      while (!done && !scopeOK()) {
-        pollfd waiting{peer.fd, 0, 0};
-        if (poll(&waiting, 1, 500) > 0) {
-          break;
-        }
-        if (!sendAll(peer.fd, wire::make_heartbeat_frame())) {
-          break;
-        }
-      }
+    if (paused || !scopeOK()) {
+      note("native input until scoped profile selected");
+      nativeMode(peer.fd, paused);
       continue;
     }
-    warned = false;
-    Channel{}.serve(peer.fd);
+    if (Channel{}.serve(peer.fd) && !done && scopeOK()) {
+      // The socket is already closed and physical input is returned to macOS.
+      if (!restarts.allow(Clock::now()) || !recoverWorker()) {
+        paused = true;
+        note("automatic recovery paused, native input retained");
+      } else {
+        note("restarted dedicated CoreHID worker");
+      }
+    }
   }
   if (!lstat(addr.sun_path, &s) && s.st_ino == inode) {
     unlink(addr.sun_path);

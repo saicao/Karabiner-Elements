@@ -11,6 +11,8 @@ fi
 exe=Karabiner-VirtualHIDDevice-Daemon
 app="build/$exe.app"
 mkdir -p "$app/Contents/MacOS"
+xcrun clang++ -std=c++23 -Wall -Wextra test_health.cpp -o build/test_health
+build/test_health
 cp Info.plist "$app/Contents/Info.plist"
 xcrun clang -fno-objc-arc -I"$corehid/vendor/vendor/include" -c "$corehid/vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m" -o build/pool.o
 xcrun clang++ -std=c++23 -O2 -Wall -Wextra -fblocks "-DY100_UID=$uid" \
@@ -22,3 +24,4 @@ codesign -s - --force --options runtime --identifier local.y100.Karabiner-CoreHI
 codesign --verify --strict "$app"
 python3 test_config.py "$app/Contents/MacOS/$exe"
 xcrun swiftc -module-cache-path "$PWD/build/swift-cache" test.swift -o build/Y100-Verify
+xcrun swiftc -module-cache-path "$PWD/build/swift-cache" ime_test.swift -o build/Y100-IME

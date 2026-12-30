@@ -39,3 +39,13 @@ These exclusions match model IDs. A physical Apple keyboard with the same ANSI I
 Run `./check.command` on an installed system. Launch `build/Y100-Verify`, focus the test window, and press Ctrl+A, Ctrl+C, Ctrl+V, and Ctrl+Left on the physical Y100. The test checks the delivered macOS shortcuts without reading or writing the pasteboard. It monitors only its own window. Terminal and remote desktop exceptions are separate application-specific rules.
 
 This deployment was tested on macOS 26.7. Updates of Karabiner or its DriverKit package may replace the external bundle or change the protocol. Recheck the installed bundle and the live keyboard after updates.
+
+## Recovery in adapter 1.1
+
+A virtual keyboard can remain listed and report ready while macOS SetReport requests are timing out. In the observed failure, changing the Caps Lock state on an isolated CoreHID keyboard was enough to reproduce the stall. The standard input source menu can also be used without triggering a stall. This change protects physical input against the stalled output path. The upstream daemon is unmodified.
+
+Before taking control the adapter submits a neutral report and checks the device counters. It watches pending, dropped and timed-out status reports using the exact virtual device's IORegistry parent. If a status write stalls, the adapter closes the Karabiner connection so macOS can resume native input, and requests a restart of the dedicated CoreHID launchd job. This deployment assumes that job is used exclusively by this adapter. A short interruption is possible and keys are never replayed. Two restarts are allowed in a rolling 45-second window. Further failures leave the keyboard native until the user selects the blank profile and then the Windows profile again.
+
+The build runs 15 additional health and retry checks. For a hands-on test, open `build/Y100-IME`, use the menu bar to select Simplified Chinese Pinyin, commit 你好, select ABC, type abc and press Ctrl+A. Only success flags are reported. Double-click `native.command` to select the blank profile with a mouse if needed. The read-only checker also tests for outstanding and timed-out reports.
+
+After repeated failures, wait at least 45 seconds before using `reconnect.command` to reselect the Windows profile. The script falls back to the existing blank profile if readiness does not return within 20 seconds. Running these scripts is optional.
