@@ -51,7 +51,7 @@ print '✓ 4 项修饰键交换、10 组共 146 条动作限定在 Y100。已排
 print '✓ 检测到 Y100 和一台 CoreHID 虚拟键盘。Karabiner 已连接，配置及权限正常。'
 # IOHIDUserDeviceDebugState provides counters only. Ignore other HID services.
 function y100_health_snapshot() {
-  /usr/sbin/ioreg -d 2 -r -c IOHIDResourceDeviceUserClient -l -w0 | /usr/bin/awk '
+  /usr/sbin/ioreg -d 4 -r -c IOHIDResourceDeviceUserClient -l -w0 | /usr/bin/awk '
     function count(field, value) {
       if (!match(stats, "\"" field "\"=[0-9]+")) return 0
       value = substr(stats,RSTART,RLENGTH)
@@ -61,12 +61,13 @@ function y100_health_snapshot() {
     function inspect() {
       if (!target || !serial || !stats) return
       found++
-      if (count("SetReportTimeoutCount") || count("SetReportDroppedCount") ||
+      if (!led || count("SetReportTimeoutCount") || count("SetReportDroppedCount") ||
           count("SetReportCount") > count("SetReportCompletedCount") ||
           !count("HandleReportCount")) errors++
     }
-    /^\+-o / {inspect(); target=0; serial=0; stats=""}
+    /^\+-o / {inspect(); target=0; serial=0; led=0; stats=""}
     /"IOHIDUserDeviceDebugState" =/ {stats=$0}
+    /"HIDEventServiceProperties" =/ && /"HIDCapsLockLED"="Inhibit"/ {led=1}
     /"Product" = "Karabiner CoreHID VirtualHIDKeyboard"/ {target=1}
     /"SerialNumber" = "pqrs.org:Karabiner-CoreHID-VirtualHIDKeyboard"/ {serial=1}
     END {inspect(); exit !(found==1 && !errors)}
@@ -74,7 +75,7 @@ function y100_health_snapshot() {
 }
 if ! y100_health_snapshot; then
   sleep 0.3
-  y100_health_snapshot || fail '虚拟键盘报告超时、未完成或设备异常。如无法打字，请双击恢复原生输入工具。'
+  y100_health_snapshot || fail '请检查虚拟键盘的指示灯设置、设备和报告状态。如无法打字，请双击恢复原生输入工具。'
 fi
-print '✓ 虚拟键盘已接收报告，未发现报告超时或未完成的状态写入。'
+print '✓ 虚拟键盘已设置指示灯写入限制，输入报告已送达，未发现超时或未完成的写入。'
 print '本次检查不采集按键。需要实测时可打开 Y100 中英文切换测试。'

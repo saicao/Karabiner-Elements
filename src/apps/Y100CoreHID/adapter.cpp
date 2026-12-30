@@ -1,6 +1,7 @@
 // Local Karabiner-Elements 17 v7 keyboard output adapter for one Y100 configuration.
 // The official Core Service does all input processing. No keyboard taps or key logs.
 #include "report_health.hpp"
+#include "virtual_led.hpp"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <atomic>
@@ -148,6 +149,7 @@ static bool scopeOK() {
 // Confirm that macOS actually created an event service for this exact output.
 struct Keyboard {
   io_registry_entry_t parent = 0;
+  bool ledConfigured = false;
   Keyboard() = default;
   Keyboard(const Keyboard&) = delete;
   ~Keyboard() { reset(); }
@@ -159,30 +161,13 @@ struct Keyboard {
   }
   bool locate() {
     reset();
-    auto match = IOServiceMatching("IOHIDEventService");
-    if (!match) {
-      return false;
-    }
-    auto props = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    if (!props) {
-      CFRelease(match);
-      return false;
-    }
-    CFDictionarySetValue(props, CFSTR("Product"), CFSTR("Karabiner CoreHID VirtualHIDKeyboard"));
-    CFDictionarySetValue(props, CFSTR("SerialNumber"), CFSTR("pqrs.org:Karabiner-CoreHID-VirtualHIDKeyboard"));
-    int vendor = 0x05ac, product = 0x024f;
-    auto vid = CFNumberCreate(nullptr, kCFNumberIntType, &vendor);
-    auto pid = CFNumberCreate(nullptr, kCFNumberIntType, &product);
-    CFDictionarySetValue(props, CFSTR("VendorID"), vid);
-    CFDictionarySetValue(props, CFSTR("ProductID"), pid);
-    CFRelease(vid);
-    CFRelease(pid);
-    CFDictionarySetValue(match, CFSTR("IOPropertyMatch"), props);
-    CFRelease(props);
+    auto match = y100::virtual_led::match_keyboard();
+    if (!match) return false;
     auto service = IOServiceGetMatchingService(kIOMainPortDefault, match);
     if (!service) {
       return false;
     }
+    ledConfigured = y100::virtual_led::configured(service);
     for (int depth = 0; depth < 7; ++depth) {
       if (IOObjectConformsTo(service, "IOHIDResourceDeviceUserClient")) {
         parent = service;
@@ -347,6 +332,11 @@ struct Channel {
             std::to_underlying(Reply::virtual_hid_pointing_ready), 0};
   }
   bool serve(int fd) {
+    y100::virtual_led led;
+    if (!led.start()) {
+      note("cannot monitor virtual keyboard registration, keeping native input");
+      return true;
+    }
     api.async_start();
     for (int i = 0; i < 100 && !failed && !connected && !done; ++i) {
       std::this_thread::sleep_for(30ms);
@@ -364,6 +354,7 @@ struct Channel {
     y100::health health;
     bool wedged = false;
     auto recheck = tick;
+    std::optional<Clock::time_point> missingPolicy;
     while (!done && connected && !failed) {
       auto now = Clock::now();
       if (now >= guard) {
@@ -386,6 +377,7 @@ struct Channel {
         visible = false;
         device.reset();
         health = {};
+        missingPolicy.reset();
         nextCheck = now;
       } else if (now >= nextCheck) {
         nextCheck = now + 45ms;
@@ -397,6 +389,18 @@ struct Channel {
             nextCheck = now + 125ms;
             continue;
           }
+          if (!device.ledConfigured) {
+            // Allow the publication callback to finish before deciding.
+            if (!missingPolicy) missingPolicy = now;
+            if (visible || now - *missingPolicy >= 500ms) {
+              note("virtual keyboard LED policy unavailable, releasing physical keyboard");
+              wedged = true;
+              break;
+            }
+            device.reset();
+            continue;
+          }
+          missingPolicy.reset();
           recheck = now + 2s;
         }
         auto sample = device.counters();

@@ -40,7 +40,15 @@ Run `./check.command` on an installed system. Launch `build/Y100-Verify`, focus 
 
 This deployment was tested on macOS 26.7. Updates of Karabiner or its DriverKit package may replace the external bundle or change the protocol. Recheck the installed bundle and the live keyboard after updates.
 
-## Recovery in adapter 1.1
+## LED handling in adapter 1.2
+
+On macOS 26.7 the CoreHID 2.2.0 keyboard could stop delivering input after a Caps Lock LED update. The keyboard filter reads its LED mode when the event service opens. Storing a new value later can succeed while the open filter still makes a blocking write.
+
+Before asking the signed daemon to create a keyboard, the adapter subscribes to IOKit first-publication notifications. The product, serial, vendor and product ID match only the Karabiner CoreHID keyboard used by this configuration. The callback sets `HIDCapsLockLED` to `Inhibit` on that transient event service. The adapter checks the stored property and verifies delivery of a neutral report before declaring readiness. No preference is written to physical devices. LED indications dependent on virtual feedback may be unavailable.
+
+This depends on the macOS filter and notification timing. A stored property alone cannot prove that the filter applied it. In a separate test, ten new virtual keyboards each completed twelve changes and restorations of their Caps Lock state with uninterrupted neutral input and no write timeouts. The recovery guard remains active. After an update, run `./check.command` and test the input source menu again. Run `python3 test_snapshot.py` for synthetic checks of the read-only diagnostic.
+
+## Recovery introduced in adapter 1.1
 
 A virtual keyboard can remain listed and report ready while macOS SetReport requests are timing out. In the observed failure, changing the Caps Lock state on an isolated CoreHID keyboard was enough to reproduce the stall. The standard input source menu can also be used without triggering a stall. This change protects physical input against the stalled output path. The upstream daemon is unmodified.
 
